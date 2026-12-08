@@ -4,7 +4,7 @@
 // Incrementing CACHE_VERSION will kick off the install event and force
 // previously cached resources to be updated from the network.
 /** @type {string} */
-const CACHE_VERSION = '1796759966|4577580';
+const CACHE_VERSION = '1796771591|6202341';
 /** @type {string} */
 const CACHE_PREFIX = 'Z!OEY-sw-cache-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
