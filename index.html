@@ -394,7 +394,7 @@ body {
 }());
 		</script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":185014896,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":185015924,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -601,9 +601,7 @@ const engine = new Engine(GODOT_CONFIG);
 		while (true) {
 			const r = await fetch('index.pck.' + ci);
 			if (!r.ok) {
-				if (ci === 0) {
-					throw new Error('Could not download the game data (' + r.status + ').');
-				}
+				if (ci === 0) throw new Error('Could not download the game data (' + r.status + ').');
 				break;
 			}
 			const buf = await r.arrayBuffer();
@@ -615,16 +613,9 @@ const engine = new Engine(GODOT_CONFIG);
 		const total = chunks.reduce((a, b) => a + b.byteLength, 0);
 		const bytes = new Uint8Array(total);
 		let off = 0;
-		for (const c of chunks) {
-			bytes.set(new Uint8Array(c), off);
-			off += c.byteLength;
-		}
+		for (const c of chunks) { bytes.set(new Uint8Array(c), off); off += c.byteLength; }
 		const buf = bytes.buffer;
-		if (cache) {
-			cache.put(PACK_URL, new Response(buf, {
-				headers: { 'content-type': 'application/octet-stream', 'x-onav-size': String(buf.byteLength) },
-			})).catch(() => {});
-		}
+		if (cache) cache.put(PACK_URL, new Response(buf, { headers: { 'content-type': 'application/octet-stream', 'x-onav-size': String(buf.byteLength) } })).catch(() => {});
 		return buf;
 	}
 
