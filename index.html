@@ -394,7 +394,7 @@ body {
 }());
 		</script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":194364644,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":196013436,"index.wasm":39358703},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -415,6 +415,13 @@ const engine = new Engine(GODOT_CONFIG);
 	let wasmLoaded = 0;
 	let packFromDisk = false;
 	let phase = 'Starting engine…';
+
+	const sharedBytes = (GODOT_CONFIG['fileSizes'] || {})['index.wasm'] || 0;
+	const pckBytes = (GODOT_CONFIG['fileSizes'] || {})['index.pck'] || 0;
+	const totalBytes = sharedBytes + pckBytes;
+	function mb(bytes) {
+		return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+	}
 
 	function setStatusMode(mode) {
 		if (statusMode === mode || !initializing) {
@@ -465,34 +472,46 @@ const engine = new Engine(GODOT_CONFIG);
 		initializing = false;
 	}
 
-	const sharedBytes = (GODOT_CONFIG['fileSizes'] || {})['index.wasm'] || 0;
-	const pckBytes = (GODOT_CONFIG['fileSizes'] || {})['index.pck'] || 0;
-	const totalBytes = sharedBytes + pckBytes;
-	function mb(bytes) {
-		return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-	}
-
 	// ---------------------------------------------------------- saved data --
-	// The pack is the whole download, and it is the file that changes with
-	// every build. Keeping the last one in Cache Storage means the phone pays
-	// for it once: the next start reads it off disk and only asks the server
-	// whether it is still current (a 304 that carries no body). A new build
-	// answers 200 instead, and that response *is* the new pack, so it is used
-	// and stored without a second download.
+	// The pack is the whole download and the file that changes with every
+	// build, so it is saved on the device in pieces and never held twice in
+	// memory. A phone that keeps one 200 MB buffer while it is copied into a
+	// second one gets its tab killed. Here each piece goes straight from the
+	// network (or from the saved copy) into one buffer, and that buffer is the
+	// only copy the page makes.
 	const PACK_PATH = GODOT_CONFIG['mainPack']
 		|| (GODOT_CONFIG['executable'] || 'index') + '.pck';
-	const PACK_URL = new URL(PACK_PATH, document.baseURI).href;
-	const PACK_CACHE = 'onav-pack-v1';
+	// The saved pieces belong to one build. The tag changes with the pack and
+	// the wasm size, so a new build never mixes its pieces with an old one and
+	// the old cache is dropped on the next start.
+	const PACK_TAG = 'b' + pckBytes + 'w' + sharedBytes;
+	const PACK_CACHE = 'onav-pack-' + PACK_TAG;
+	const SAVED_URL = new URL(PACK_PATH + '.saved', document.baseURI).href;
 
-	async function openPackCache() {
+	async function openCache() {
 		if (!('caches' in window)) {
 			return null;
 		}
 		try {
-			return await caches.open(PACK_CACHE);
+			const cache = await caches.open(PACK_CACHE);
+			try {
+				const names = await caches.keys();
+				names.forEach((other) => {
+					if (other !== PACK_CACHE && other.indexOf('onav-') === 0) {
+						caches.delete(other).catch(() => {});
+					}
+				});
+			} catch (e) {
+				// listing the caches is a nicety, not a requirement
+			}
+			return cache;
 		} catch (e) {
 			return null;
 		}
+	}
+
+	function chunkUrl(index) {
+		return new URL(PACK_PATH + '.' + index, document.baseURI).href;
 	}
 
 	function drawProgress() {
@@ -506,141 +525,118 @@ const engine = new Engine(GODOT_CONFIG);
 		}
 	}
 
-	// Reads a pack response with progress, then keeps a copy on the device.
-	async function readPack(resp, cache) {
-		const total = Number(resp.headers.get('content-length')) || 0;
-		let buf;
+	// One piece of the pack: from the device when it is saved there, from the
+	// network when it is not. It is written into the pack buffer at `at`, and
+	// the copy for the next start is saved while it downloads, in the browser's
+	// own storage instead of in this page's memory.
+	async function readChunk(index, bytes, at, cache) {
+		const url = chunkUrl(index);
+		let resp = cache ? await cache.match(url).catch(() => null) : null;
+		if (!resp) {
+			resp = await fetch(url);
+			if (!resp.ok) {
+				if (resp.body) {
+					try { resp.body.cancel(); } catch (e) {}
+				}
+				return -1;
+			}
+			packFromDisk = false;
+			if (cache) {
+				cache.put(url, resp.clone()).catch(() => {});
+			}
+		}
+		let written = 0;
 		if (resp.body && resp.body.getReader) {
 			const reader = resp.body.getReader();
-			const chunks = [];
-			let size = 0;
-			pckLoaded = 0;
 			for (;;) {
 				const step = await reader.read();
 				if (step.done) {
 					break;
 				}
-				chunks.push(step.value);
-				size += step.value.length;
-				pckLoaded = size;
+				if (at + written + step.value.length > bytes.length) {
+					throw new Error('The game data is larger than this build expects.');
+				}
+				bytes.set(step.value, at + written);
+				written += step.value.length;
+				pckLoaded = at + written;
 				drawProgress();
 			}
-			const bytes = new Uint8Array(size);
-			let at = 0;
-			for (const chunk of chunks) {
-				bytes.set(chunk, at);
-				at += chunk.length;
-			}
-			buf = bytes.buffer;
 		} else {
-			buf = await resp.arrayBuffer();
-			pckLoaded = buf.byteLength;
+			const piece = new Uint8Array(await resp.arrayBuffer());
+			if (at + piece.length > bytes.length) {
+				throw new Error('The game data is larger than this build expects.');
+			}
+			bytes.set(piece, at);
+			written = piece.length;
+			pckLoaded = at + written;
 			drawProgress();
 		}
-		if (cache) {
-			const tag = resp.headers.get('etag') || '';
-			const modified = resp.headers.get('last-modified') || '';
-			cache.put(PACK_URL, new Response(buf, {
-				headers: {
-					'content-type': 'application/octet-stream',
-					'x-onav-tag': tag,
-					'x-onav-lm': modified,
-					'x-onav-size': String(buf.byteLength || total),
-				},
-			})).catch(() => {});
-		}
-		return buf;
+		return written;
 	}
 
-	// The pack, from this device if it is still current, from the network if not.
+	// The pack, built into one buffer straight from the pieces.
 	async function loadPack() {
-		const cache = await openPackCache();
-		const hit = cache ? await cache.match(PACK_URL).catch(() => null) : null;
-		if (hit) {
-			const tag = hit.headers.get('x-onav-tag') || '';
-			const modified = hit.headers.get('x-onav-lm') || '';
-			if (tag || modified) {
-				const headers = {};
-				if (tag) {
-					headers['If-None-Match'] = tag;
-				}
-				if (modified) {
-					headers['If-Modified-Since'] = modified;
-				}
-				try {
-					setStatusLine('Checking the game data on this device…');
-					const probe = await fetch(PACK_URL, { headers: headers, cache: 'no-store' });
-					if (probe.status === 304) {
-						packFromDisk = true;
-						pckLoaded = Number(hit.headers.get('x-onav-size')) || 0;
-						drawProgress();
-						setStatusLine('Game data is on this device — no download needed.');
-						return await hit.arrayBuffer();
+		const cache = await openCache();
+		packFromDisk = cache ? (await cache.match(SAVED_URL).catch(() => null)) !== null : false;
+		if (pckBytes > 0) {
+			phase = packFromDisk ? 'Reading the saved game data' : 'Downloading the game data';
+			setStatusLine(packFromDisk
+				? 'Reading the game data on this device…'
+				: 'Downloading the game data…');
+			const bytes = new Uint8Array(pckBytes);
+			let at = 0;
+			for (let i = 0; ; i++) {
+				const n = await readChunk(i, bytes, at, cache);
+				if (n < 0) {
+					if (i === 0) {
+						throw new Error('Could not download the game data.');
 					}
-					if (probe.ok) {
-						phase = 'Downloading the new build';
-						setStatusLine('New build — downloading the game data…');
-						return await readPack(probe, cache);
-					}
-					if (probe.body) {
-						try { probe.body.cancel(); } catch (e) {}
-					}
-				} catch (e) {
-					// offline: the copy on this device is all there is
-					packFromDisk = true;
-					pckLoaded = Number(hit.headers.get('x-onav-size')) || 0;
-					drawProgress();
-					return await hit.arrayBuffer();
+					break;
 				}
+				at += n;
 			}
+			if (at !== pckBytes) {
+				throw new Error('The game data is incomplete (' + at + ' of ' + pckBytes + ' bytes).');
+			}
+			pckLoaded = pckBytes;
+			drawProgress();
+			if (cache) {
+				cache.put(SAVED_URL, new Response('ok')).catch(() => {});
+			}
+			return bytes.buffer;
 		}
-		phase = 'Downloading the game data';
-		setStatusLine('Downloading the game data…');
-		const chunks = [];
-		let ci = 0;
-		while (true) {
-			const r = await fetch('index.pck.' + ci);
-			if (!r.ok) {
-				if (ci === 0) throw new Error('Could not download the game data (' + r.status + ').');
+		// No size in the build: read the pieces into a list and join them.
+		const pieces = [];
+		for (let i = 0; ; i++) {
+			const resp = await fetch(chunkUrl(i));
+			if (!resp.ok) {
+				if (i === 0) {
+					throw new Error('Could not download the game data (' + resp.status + ').');
+				}
 				break;
 			}
-			const buf = await r.arrayBuffer();
-			chunks.push(buf);
-			pckLoaded += buf.byteLength;
+			const piece = await resp.arrayBuffer();
+			pieces.push(piece);
+			pckLoaded += piece.byteLength;
 			drawProgress();
-			ci++;
 		}
-		const total = chunks.reduce((a, b) => a + b.byteLength, 0);
-		const bytes = new Uint8Array(total);
-		let off = 0;
-		for (const c of chunks) { bytes.set(new Uint8Array(c), off); off += c.byteLength; }
-		const buf = bytes.buffer;
-		if (cache) cache.put(PACK_URL, new Response(buf, { headers: { 'content-type': 'application/octet-stream', 'x-onav-size': String(buf.byteLength) } })).catch(() => {});
-		return buf;
+		const whole = new Uint8Array(pieces.reduce((a, b) => a + b.byteLength, 0));
+		let at = 0;
+		for (const piece of pieces) {
+			whole.set(new Uint8Array(piece), at);
+			at += piece.byteLength;
+		}
+		return whole.buffer;
 	}
 
-	// Does this device already hold the current pack? Used only for the ready
-	// line, so it asks with HEAD: a stale copy must never cost a download here,
-	// and the real load checks again before it uses what is on disk.
+	// True when every piece of this build is saved on the device, so the ready
+	// line can say the start needs no download.
 	async function packOnDevice() {
-		const cache = await openPackCache();
-		if (!cache) {
+		const cache = await openCache();
+		if (!cache || pckBytes <= 0) {
 			return false;
 		}
-		const hit = await cache.match(PACK_URL).catch(() => null);
-		if (!hit) {
-			return false;
-		}
-		const tag = hit.headers.get('x-onav-tag') || '';
-		if (!tag) {
-			return false;
-		}
-		try {
-			const head = await fetch(PACK_URL, { method: 'HEAD', cache: 'no-store' });
-			return head.ok && (head.headers.get('etag') || '') === tag;
-		} catch (e) {
-			return true;
-		}
+		return (await cache.match(SAVED_URL).catch(() => null)) !== null;
 	}
 
 	// iOS and Android only let a page create a running AudioContext, and only
